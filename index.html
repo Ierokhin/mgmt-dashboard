@@ -253,6 +253,7 @@
     /* ===== CHARTS ===== */
     .charts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
     .charts-grid.three-col { grid-template-columns: 1fr 1fr 1fr; }
+    .charts-grid + .charts-grid { margin-top: 16px; }
     .chart-card {
       background: var(--card); border: 1px solid var(--card-border);
       padding: 24px 28px 28px; border-radius: 6px;
@@ -347,6 +348,8 @@
     tr.fact td { color: var(--text); font-weight: 600; }
     tr.fact td:first-child::before { content: "▸"; color: var(--accent, var(--text)); margin-right: 6px; font-weight: 700; }
     tr.plan td:first-child::before { content: "◦"; color: var(--text-faint); margin-right: 6px; }
+    tr.var td { color: var(--text-dim); font-size: 11px; }
+    tr.var td:first-child::before { content: "Δ"; color: var(--text-faint); margin-right: 6px; }
     .cell-pos { color: var(--c-pos) !important; font-weight: 700; }
     .cell-neg { color: var(--c-neg) !important; font-weight: 700; }
     .cell-future { color: var(--text-faint) !important; }
@@ -403,11 +406,13 @@
       baseline: 'No channel investment · organic sales only',
       growth:   'With channel investment · Upwork, Fiverr, partners, CSR',
       channel:  'Deep-dive into new channel economics · J-curve over 24 months',
+      cash:     'Agency · Rent · Interactive Brokers · monthly result in EUR',
     };
     const SCENARIO_SUBS = {
       baseline: 'No invest',
       growth:   'With invest',
       channel:  'ROI analysis',
+      cash:     '3 businesses',
     };
 
     // Demo data — used when APPS_SCRIPT_URL is not set yet
@@ -488,6 +493,32 @@
         }
       }
     };
+
+    // Demo data for the Cash Flow tab (shape = ?view=cash of the Apps Script)
+    const DEMO_CASH = (() => {
+      const ibOpen = 38742.5, mRate = Math.pow(1.2, 1 / 12) - 1;
+      const ibPlan = Array.from({ length: 12 }, (_, i) => ibOpen * Math.pow(1.2, i / 12) * mRate);
+      const nul = (arr) => arr.concat(Array(12 - arr.length).fill(null));
+      return {
+        updatedAt: new Date().toISOString(),
+        currency: 'EUR', uahPerEur: 50,
+        months: ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'],
+        opening: { cashFlow: 29631.4, interactiveBrokers: ibOpen },
+        agency: {
+          plan: [-6196,-6196,-5758,-5758,-5312,-5312,-4856,-3475,-2080,-202,2169,4564],
+          fact: nul([164,-3939,-6318,-6890,-5120,-4350,-3980,-2610,-1770,-420,1250]),
+        },
+        rent: {
+          plan: Array(12).fill(1000),
+          fact: nul([445,890,910,1020,980,1010,940,1100,985,1050,1015]),
+        },
+        interactiveBrokers: {
+          plan: ibPlan,
+          fact: nul([635,388,-210,540,720,455,610,-120,830,505,690]),
+          share: Array(12).fill(0.5),
+        },
+      };
+    })();
 
     const isDemoMode = () => !APPS_SCRIPT_URL || APPS_SCRIPT_URL.includes('PASTE_YOUR');
 
@@ -616,6 +647,9 @@
 
     // ---------- State ----------
     let dashboardData = null;
+    let cashData = null;       // payload of ?view=cash (Cash Flow tab)
+    let cashError = null;      // why the Cash Flow data could not be loaded
+    let cashModel = null;      // computed view model, rebuilt on every render of the tab
     let currentScenario = 'baseline';
     const charts = new Map();
 
@@ -633,12 +667,25 @@
     async function load() {
       const btn = document.querySelector('.refresh-btn');
       if (btn) { btn.disabled = true; btn.textContent = '… Loading'; }
-      if (isDemoMode()) { dashboardData = DEMO_DATA; render(); return; }
+      if (isDemoMode()) { dashboardData = DEMO_DATA; cashData = DEMO_CASH; cashError = null; render(); return; }
       try {
+        // Cash Flow data is loaded in parallel; its failure must not break the other tabs.
+        const sep = APPS_SCRIPT_URL.includes('?') ? '&' : '?';
+        const cashPromise = fetch(APPS_SCRIPT_URL + sep + 'view=cash&t=' + Date.now())
+          .then(r => r.json())
+          .then(c => {
+            if (c.error) throw new Error(c.error);
+            if (!c.agency) throw new Error('The script has no Cash Flow view yet — paste the updated Apps Script and redeploy (New version).');
+            return c;
+          });
+        cashPromise.catch(() => {}); // handled below; avoids an unhandled rejection if the main request fails first
+
         const res = await fetch(APPS_SCRIPT_URL + '?t=' + Date.now());
         const data = await res.json();
         if (data.error) throw new Error(data.error);
         dashboardData = data;
+        try { cashData = await cashPromise; cashError = null; }
+        catch (e) { cashData = null; cashError = e.message || String(e); }
         render();
       } catch (err) {
         destroyCharts();
@@ -656,7 +703,8 @@
     function render() {
       destroyCharts();
       const d = dashboardData;
-      const scenario = d.scenarios[currentScenario];
+      const isCash = currentScenario === 'cash';
+      const scenario = isCash ? null : d.scenarios[currentScenario];
       const isChannel = currentScenario === 'channel';
       const isGrowth = currentScenario === 'growth';
 
@@ -664,11 +712,11 @@
         day: 'numeric', month: 'short', year: 'numeric'
       });
 
-      const tabsHtml = ['baseline', 'growth', 'channel'].map(name => {
-        const sc = d.scenarios[name];
+      const tabsHtml = ['baseline', 'growth', 'channel', 'cash'].map(name => {
+        const label = name === 'cash' ? 'Cash Flow' : d.scenarios[name].label;
         const active = name === currentScenario;
         return `<button class="tab ${active ? 'active' : ''}" onclick="setScenario('${name}')">
-          <span>${sc.label}</span><span class="tab-sub">${SCENARIO_SUBS[name]}</span>
+          <span>${label}</span><span class="tab-sub">${SCENARIO_SUBS[name]}</span>
         </button>`;
       }).join('');
 
@@ -689,13 +737,16 @@
           <div class="scenario-caption">${SCENARIO_CAPTIONS[currentScenario]}</div>
         </div>`;
 
-      const bodyHtml = isChannel
-        ? buildChannelBody(scenario)
-        : buildPLBody(d, scenario, isGrowth);
+      const bodyHtml = isCash
+        ? buildCashBody()
+        : isChannel
+          ? buildChannelBody(scenario)
+          : buildPLBody(d, scenario, isGrowth);
 
       document.getElementById('app').innerHTML = headerHtml + bodyHtml;
 
-      if (isChannel) drawChannelCharts(scenario);
+      if (isCash) drawCashCharts();
+      else if (isChannel) drawChannelCharts(scenario);
       else drawPLCharts(d, scenario, isGrowth);
     }
 
@@ -789,6 +840,229 @@
       return `
         <div class="section-label">Cash position · liquidity &amp; runway</div>
         <div class="cash-grid">${cashCard}${runwayCard}</div>`;
+    }
+
+    // ============================================================
+    //  Cash Flow view (Agency · Rent · Interactive Brokers)
+    //  Data: ?view=cash of the Apps Script — monthly plan/fact in EUR.
+    //  Opening balance exists only for the total; each business shows the
+    //  monthly result "as if from zero". Months that are not complete yet
+    //  (the current one and future ones) are shown as dashes.
+    // ============================================================
+    const CASH_YEAR = 2026;
+    const CASH_MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    const CASH_TOTAL_COLOR = '#0891b2';
+    const CASH_BIZ = [
+      { key: 'agency',             label: 'Agency',              icon: 'A', color: '#ea580c' },
+      { key: 'rent',               label: 'Rent',                icon: 'R', color: '#7c3aed' },
+      { key: 'interactiveBrokers', label: 'Interactive Brokers', icon: 'IB', color: '#0d9488' },
+    ];
+
+    // 12 numbers or nulls (blank cell / missing / NaN → null)
+    function num12(a) {
+      return Array.from({ length: 12 }, (_, i) => {
+        const v = a ? a[i] : null;
+        return (v === null || v === undefined || v === '' || isNaN(v)) ? null : Number(v);
+      });
+    }
+    // Per-month sum of several series; a month is null only when every series is null there
+    function sumNullable(arrs) {
+      return Array.from({ length: 12 }, (_, i) => {
+        const vals = arrs.map(a => a[i]).filter(v => v !== null);
+        return vals.length ? vals.reduce((x, y) => x + y, 0) : null;
+      });
+    }
+    const sumKnown = (arr) => arr.reduce((t, v) => t + (v === null ? 0 : v), 0);
+    const hasAny = (arr) => arr.some(v => v !== null);
+
+    function buildCashModel(c) {
+      const biz = CASH_BIZ.map(b => {
+        const src = c[b.key] || {};
+        return Object.assign({}, b, { plan: num12(src.plan), fact: num12(src.fact), share: num12(src.share) });
+      });
+
+      // last completed month: the month before today (never beyond the data we actually have)
+      const now = new Date();
+      const y = now.getFullYear();
+      const byDate = y > CASH_YEAR ? 11 : (y < CASH_YEAR ? -1 : now.getMonth() - 1);
+      let lastData = -1;
+      biz.forEach(b => b.fact.forEach((v, i) => { if (v !== null && i > lastData) lastData = i; }));
+      const lastIdx = Math.min(byDate, lastData);
+
+      biz.forEach(b => { b.fact = b.fact.map((v, i) => i <= lastIdx ? v : null); });
+      const total = {
+        label: 'Total', icon: 'Σ', color: CASH_TOTAL_COLOR,
+        plan: sumNullable(biz.map(b => b.plan)),
+        fact: sumNullable(biz.map(b => b.fact)),
+      };
+
+      const op = c.opening || {};
+      const openCash = Number(op.cashFlow) || 0;
+      const openIb = Number(op.interactiveBrokers) || 0;
+      const opening = openCash + openIb;
+
+      // total balance = opening + cumulative result
+      const cumPlan = cumulative(total.plan);
+      const cumFact = cumulative(total.fact);
+      const balPlan = cumPlan.map(v => opening + v);
+      const balFact = cumFact.map((v, i) => i <= lastIdx ? opening + v : null);
+
+      return { biz, total, opening, openCash, openIb, lastIdx, balPlan, balFact };
+    }
+
+    // One side of a business card: sum of months 0..lastIdx
+    const cashYtd = (arr, lastIdx) => sumKnown(arr.slice(0, Math.max(lastIdx + 1, 0)));
+
+    function buildCashBody() {
+      if (!cashData) {
+        return `
+          <div class="error">
+            <b>Cash Flow data is not available</b>
+            ${cashError || 'No data received.'}<br><br>
+            The other tabs are not affected. Check that the Apps Script contains the <code>?view=cash</code> view and is
+            deployed as a <code>New version</code> with <code>Anyone</code> access.
+          </div>`;
+      }
+
+      const m = cashModel = buildCashModel(cashData);
+      const li = m.lastIdx;
+      const lastMonth = li >= 0 ? CASH_MONTHS[li] : '—';
+      const lm = (arr) => li >= 0 && arr[li] !== null ? arr[li] : 0;
+
+      // ---- balance cards (total only) ----
+      const balNow = li >= 0 ? m.balFact[li] : m.opening;
+      const balPlanNow = li >= 0 ? m.balPlan[li] : m.opening;
+      const balDelta = balNow - balPlanNow;
+      const balCls = Math.abs(balDelta) < 0.5 ? 'neutral' : (balDelta > 0 ? 'pos' : 'neg');
+      const balCard = `
+        <div class="kpi-card" style="--accent: var(--c-cash)">
+          <div class="kpi-label">Total balance · ${li >= 0 ? 'end of ' + lastMonth : 'opening'}</div>
+          <div class="kpi-value">${fmtEur(balNow)}</div>
+          <div class="kpi-meta">
+            <span class="kpi-plan">Plan ${fmtEur(balPlanNow)}</span>
+            <span class="kpi-delta ${balCls}">${fmtEurDelta(balDelta)} vs plan</span>
+          </div>
+          <div class="kpi-bar"><div class="kpi-bar-fill" style="width:100%"></div></div>
+        </div>`;
+      const openCard = `
+        <div class="kpi-card" style="--accent: var(--c-cash)">
+          <div class="kpi-label">Opening balance · 1 Jan ${CASH_YEAR}</div>
+          <div class="kpi-value">${fmtEur(m.opening)}</div>
+          <div class="kpi-meta">
+            <span class="kpi-plan">Cash Flow ${fmtEur(m.openCash)}</span>
+            <span class="kpi-delta neutral">Interactive Brokers ${fmtEur(m.openIb)}</span>
+          </div>
+          <div class="kpi-bar"><div class="kpi-bar-fill" style="width:100%"></div></div>
+        </div>`;
+
+      // ---- result cards: total + 3 businesses ----
+      const allRows = [m.total].concat(m.biz);
+      const resultCards = allRows.map(r => kpiCardSplit(
+        r.label, r.icon, lastMonth,
+        lm(r.fact), lm(r.plan),
+        cashYtd(r.fact, li), cashYtd(r.plan, li),
+        fmtEur, fmtEurDelta, false, r.color
+      )).join('');
+
+      const fx = cashData.uahPerEur ? ` · UAH ÷ ${cashData.uahPerEur}` : '';
+
+      return `
+        <div class="section-label">Total balance · opening + cumulative result</div>
+        <div class="cash-grid">${balCard}${openCard}</div>
+
+        <div class="section-label">Result · ${lastMonth} ${CASH_YEAR} (last month) · total &amp; by business</div>
+        <div class="kpi-grid">${resultCards}</div>
+
+        <div class="section-label">Total balance · plan vs actual</div>
+        <div class="charts-grid">
+          ${chartCard('chart-cash-balance', 'Total balance', 'Opening + cumulative result · all businesses', CASH_TOTAL_COLOR, true)}
+        </div>
+
+        <div class="section-label">Cumulative result by business · plan vs actual</div>
+        <div class="charts-grid three-col">
+          ${m.biz.map(b => chartCard('chart-cash-' + b.key, b.label, 'Cumulative result · from zero', b.color)).join('')}
+        </div>
+
+        <div class="section-label">Monthly breakdown · plan vs actual by month${fx}</div>
+        <div class="table-card"><div class="table-wrap">${buildCashTable(m)}</div></div>`;
+    }
+
+    function buildCashTable(m) {
+      const li = m.lastIdx;
+      const head = CASH_MONTHS.map(mo => `<th>${mo}</th>`).join('');
+      const dash = `<td class="cell-future">—</td>`;
+      const style = (accent) => `style="--accent: ${accent}"`;
+
+      const planRow = (label, arr, accent) => {
+        const cells = arr.map(v => v === null ? dash : `<td>${fmtEur(v)}</td>`).join('');
+        return `<tr class="plan" ${style(accent)}><td>${label} · Plan</td>${cells}<td class="total-col">${hasAny(arr) ? fmtEur(sumKnown(arr)) : '—'}</td></tr>`;
+      };
+      const factRow = (label, arr, planArr, accent) => {
+        const cells = arr.map((v, i) => {
+          if (v === null || i > li) return dash;
+          const p = planArr[i];
+          const cls = p === null ? '' : (v >= p ? 'cell-pos' : 'cell-neg');
+          return `<td class="${cls}">${fmtEur(v)}</td>`;
+        }).join('');
+        return `<tr class="fact" ${style(accent)}><td>${label} · Actual</td>${cells}<td class="total-col">${hasAny(arr) ? fmtEur(sumKnown(arr)) : '—'}</td></tr>`;
+      };
+      const varRow = (arr, planArr) => {
+        let tot = 0, any = false;
+        const cells = arr.map((v, i) => {
+          if (v === null || i > li || planArr[i] === null) return dash;
+          let d = v - planArr[i]; if (Math.abs(d) < 0.5) d = 0; tot += d; any = true;
+          return `<td class="${d >= 0 ? 'cell-pos' : 'cell-neg'}">${fmtEurDelta(d)}</td>`;
+        }).join('');
+        return `<tr class="var"><td>Actual vs plan</td>${cells}<td class="total-col">${any ? fmtEurDelta(tot) : '—'}</td></tr>`;
+      };
+      const group = (title, color, rows) =>
+        `<tr class="group-header"><td colspan="14"><span class="accent-mark" style="background:${color}"></span>${title}</td></tr>` + rows;
+
+      // Total group: result + balance
+      const balPlanRow = `<tr class="plan" ${style(CASH_TOTAL_COLOR)}><td>Balance · Plan</td>${m.balPlan.map(v => `<td>${fmtEur(v)}</td>`).join('')}<td class="total-col">${fmtEur(m.balPlan[11])}</td></tr>`;
+      const balFactRow = `<tr class="fact" ${style(CASH_TOTAL_COLOR)}><td>Balance · Actual</td>${m.balFact.map((v, i) => v === null || i > li ? dash : `<td class="${v >= m.balPlan[i] ? 'cell-pos' : 'cell-neg'}">${fmtEur(v)}</td>`).join('')}<td class="total-col">${li >= 0 ? fmtEur(m.balFact[li]) : '—'}</td></tr>`;
+
+      let html = group('Total · all businesses', CASH_TOTAL_COLOR,
+        planRow('Result', m.total.plan, CASH_TOTAL_COLOR) +
+        factRow('Result', m.total.fact, m.total.plan, CASH_TOTAL_COLOR) +
+        varRow(m.total.fact, m.total.plan) +
+        balPlanRow + balFactRow);
+
+      m.biz.forEach(b => {
+        let title = b.label;
+        if (b.key === 'interactiveBrokers') {
+          const sh = li >= 0 ? b.share[li] : b.share.find(v => v !== null);
+          if (sh !== null && sh !== undefined) title += ` · BA share ${Math.round(sh * 100)}%`;
+        }
+        html += group(title, b.color,
+          planRow('Result', b.plan, b.color) +
+          factRow('Result', b.fact, b.plan, b.color) +
+          varRow(b.fact, b.plan));
+      });
+
+      return `<table>
+        <thead><tr><th>Metric</th>${head}<th class="total-col">Total</th></tr></thead>
+        <tbody>${html}</tbody>
+      </table>`;
+    }
+
+    function drawCashCharts() {
+      const m = cashModel;
+      if (!m) return;
+      const li = m.lastIdx;
+      const gap = (arr) => arr.map((v, i) => i <= li ? v : null);
+
+      drawLineChart('chart-cash-balance', CASH_MONTHS, [
+        { label: 'Plan',   data: m.balPlan,           color: CASH_TOTAL_COLOR, alpha: 0.32, dashed: true },
+        { label: 'Actual', data: gap(m.balFact),      color: CASH_TOTAL_COLOR, alpha: 1.0,  dashed: false }
+      ], v => fmtEur(v));
+
+      m.biz.forEach(b => {
+        drawLineChart('chart-cash-' + b.key, CASH_MONTHS, [
+          { label: 'Plan',   data: cumulative(b.plan),        color: b.color, alpha: 0.32, dashed: true },
+          { label: 'Actual', data: gap(cumulative(b.fact)),   color: b.color, alpha: 1.0,  dashed: false }
+        ], v => fmtEur(v));
+      });
     }
 
     // ============================================================
@@ -1062,7 +1336,7 @@
     // positive — against a planned loss or an actual loss it means nothing.
     function planBlock(col, fact, plan, fmt, deltaFmt, isCost, numClass, showPct) {
       const delta = (fact || 0) - (plan || 0);
-      const flat = delta === 0;
+      const flat = Math.abs(delta) < 0.5; // sub-unit differences read as "on plan", never "−€0"
       const good = isCost ? delta <= 0 : delta >= 0;
       const cls = flat ? 'neutral' : (good ? 'pos' : 'neg');
       // The plan line above already names the plan, so the pill carries only the gap.
@@ -1099,9 +1373,9 @@
         </div>`;
     }
 
-    function chartCard(canvasId, title, subtitle, accentColor) {
+    function chartCard(canvasId, title, subtitle, accentColor, full = false) {
       return `
-        <div class="chart-card">
+        <div class="chart-card${full ? ' full-width' : ''}">
           <div class="chart-header">
             <div>
               <div class="chart-title">${title}</div>
